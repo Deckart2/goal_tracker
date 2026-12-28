@@ -276,9 +276,19 @@ function renderStatus() {
   }
 }
 
-// Running share of periods in which the goal was fully achieved, from the
-// goal's start to the selected date. The current period is dropped only when
+// Number of periods that make up a ~2-week rolling window.
+function rollingWindow(interval) {
+  switch (interval) {
+    case "day":  return 14;
+    case "week": return 2;
+    default:     return 1; // a month/year period already spans >= 2 weeks
+  }
+}
+
+// 2-week rolling share of periods in which the goal was fully achieved, from
+// the goal's start to the selected date. The current period is dropped when
 // the selected day has no submitted entry (an unstarted in-progress period).
+// Points are only plotted once a full rolling window of data exists.
 function periodSeries(goal) {
   const endStr = state.selectedDate;
   let startStr = goal.start_date || endStr;
@@ -301,15 +311,21 @@ function periodSeries(goal) {
     order.pop();
   }
 
-  // Each period is a binary success (target met or not); plot the running share.
+  // Binary success per remaining period (target met or not), oldest first.
+  const achieved = order.map(key =>
+    (goal.target_count > 0 && sums.get(key) >= goal.target_count) ? 1 : 0
+  );
+
+  // Rolling average over the window; skip points that lack a full window.
+  const W = rollingWindow(goal.interval);
   const labels = [];
   const values = [];
-  let achieved = 0;
-  order.forEach((key, i) => {
-    if (goal.target_count > 0 && sums.get(key) >= goal.target_count) achieved++;
-    labels.push(key);
-    values.push(achieved / (i + 1));
-  });
+  for (let i = W - 1; i < achieved.length; i++) {
+    let sum = 0;
+    for (let j = i - W + 1; j <= i; j++) sum += achieved[j];
+    labels.push(order[i]);
+    values.push(sum / W);
+  }
   return { labels, values };
 }
 
@@ -324,15 +340,24 @@ function renderTrends() {
   }
 
   for (const goal of goals) {
+    const { labels, values } = periodSeries(goal);
     const card = document.createElement("div");
     card.className = "card";
+
+    // Needs a full 2-week window before the rolling average has a first point.
+    if (!labels.length) {
+      card.innerHTML = `
+        <div class="card-title">${escapeHtml(goal.short_name)}</div>
+        <p class="empty">Not enough data yet.</p>`;
+      container.appendChild(card);
+      continue;
+    }
+
     card.innerHTML = `
       <div class="card-title">${escapeHtml(goal.short_name)}</div>
-      <div class="card-sub">share of ${INTERVAL_LABEL[goal.interval] || goal.interval}s achieved over time</div>
       <div class="chart-wrap"><canvas></canvas></div>`;
     container.appendChild(card);
 
-    const { labels, values } = periodSeries(goal);
     const ctx = card.querySelector("canvas");
     if (state.charts[goal.goal_id]) state.charts[goal.goal_id].destroy();
     state.charts[goal.goal_id] = new Chart(ctx, {
