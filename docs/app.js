@@ -1,0 +1,334 @@
+"use strict";
+
+const state = {
+  password: null,
+  goals: [],        // {goal_id, description, short_name, interval, target_count, active, start_date}
+  results: [],      // {date, goal_id, count, updated_at}
+  selectedDate: todayStr(),
+  charts: {}        // goal_id -> Chart instance
+};
+
+// ---------- date utilities ----------
+function todayStr() {
+  return formatDate(new Date());
+}
+function formatDate(d) {
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+function parseDate(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+// ISO week key, e.g. "2027-W07".
+function isoWeekKey(d) {
+  const date = new Date(d.getTime());
+  date.setHours(0, 0, 0, 0);
+  // Shift to the Thursday of this week — it determines the ISO week-year.
+  date.setDate(date.getDate() + 3 - ((date.getDay() + 6) % 7));
+  const week1 = new Date(date.getFullYear(), 0, 4);
+  const week = 1 + Math.round(
+    ((date - week1) / 86400000 - 3 + ((week1.getDay() + 6) % 7)) / 7
+  );
+  return `${date.getFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+// The period bucket a date falls into, per the goal's interval.
+function periodKey(dateStr, interval) {
+  switch (interval) {
+    case "week":  return isoWeekKey(parseDate(dateStr));
+    case "month": return dateStr.slice(0, 7);
+    case "year":  return dateStr.slice(0, 4);
+    case "day":
+    default:      return dateStr;
+  }
+}
+
+// ---------- API ----------
+async function api(action, payload = {}) {
+  if (!CONFIG.SCRIPT_URL) {
+    throw new Error("SCRIPT_URL is not set in config.js.");
+  }
+  // text/plain avoids a CORS preflight that Apps Script cannot answer.
+  const res = await fetch(CONFIG.SCRIPT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({ action, password: state.password, ...payload })
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "Request failed.");
+  return data;
+}
+
+// ---------- auth ----------
+async function login(password) {
+  state.password = password;
+  const data = await api("getData");
+  state.goals = data.goals;
+  state.results = data.results;
+  sessionStorage.setItem("gt_pw", password);
+  document.getElementById("gate").classList.add("hidden");
+  document.getElementById("app").classList.remove("hidden");
+  renderAll();
+}
+
+// ---------- results helpers ----------
+function resultCount(goalId, dateStr) {
+  const r = state.results.find(x => x.goal_id === goalId && x.date === dateStr);
+  return r ? r.count : 0;
+}
+
+function setLocalResult(goalId, dateStr, count) {
+  const existing = state.results.find(x => x.goal_id === goalId && x.date === dateStr);
+  if (existing) {
+    existing.count = count;
+  } else {
+    state.results.push({ goal_id: goalId, date: dateStr, count: count, updated_at: "" });
+  }
+}
+
+async function changeCount(goal, delta) {
+  const dateStr = state.selectedDate;
+  const current = resultCount(goal.goal_id, dateStr);
+  const next = Math.max(0, current + delta);
+  if (next === current) return;
+
+  setLocalResult(goal.goal_id, dateStr, next); // optimistic
+  renderSubmission();
+  renderStatus();
+  try {
+    await api("setResult", { goal_id: goal.goal_id, date: dateStr, count: next });
+  } catch (err) {
+    setLocalResult(goal.goal_id, dateStr, current); // revert on failure
+    renderSubmission();
+    renderStatus();
+    alert("Could not save: " + err.message);
+  }
+}
+
+// Active goals whose start_date is on or before the selected date.
+function goalsForSelectedDate() {
+  return state.goals.filter(g =>
+    g.active && (!g.start_date || g.start_date <= state.selectedDate)
+  );
+}
+
+// ---------- gradations ----------
+function classify(fraction) {
+  if (fraction >= 1)    return { cls: "g-met",    emoji: "✅", label: "Met" };
+  if (fraction >= 0.75) return { cls: "g-near",   emoji: "🙂", label: "Nearly there" };
+  if (fraction >= 0.5)  return { cls: "g-close",  emoji: "😐", label: "Close" };
+  if (fraction >= 0.25) return { cls: "g-under",  emoji: "😕", label: "Underway" };
+  if (fraction > 0)     return { cls: "g-barely", emoji: "🙁", label: "Barely started" };
+  return { cls: "g-none", emoji: "😞", label: "No progress" };
+}
+
+// Total count for a goal across the period containing the selected date.
+function periodSum(goal, dateStr) {
+  const key = periodKey(dateStr, goal.interval);
+  return state.results
+    .filter(r => r.goal_id === goal.goal_id && periodKey(r.date, goal.interval) === key)
+    .reduce((sum, r) => sum + r.count, 0);
+}
+
+// ---------- rendering ----------
+function renderAll() {
+  renderSubmission();
+  renderStatus();
+  renderTrends();
+}
+
+const INTERVAL_LABEL = { day: "day", week: "week", month: "month", year: "year" };
+
+function renderSubmission() {
+  const container = document.getElementById("submit-list");
+  const goals = goalsForSelectedDate();
+  container.innerHTML = "";
+
+  if (!goals.length) {
+    container.innerHTML = `<p class="empty">No active goals for this date.</p>`;
+    return;
+  }
+
+  for (const goal of goals) {
+    const count = resultCount(goal.goal_id, state.selectedDate);
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="card-title">${escapeHtml(goal.short_name)}</div>
+      <div class="card-sub">${escapeHtml(goal.description)}</div>
+      <div class="counter">
+        <button type="button" aria-label="decrease">−</button>
+        <span class="count">${count}</span>
+        <button type="button" aria-label="increase">+</button>
+        <span class="target">target ${goal.target_count} / ${INTERVAL_LABEL[goal.interval] || goal.interval}</span>
+      </div>`;
+    const [minus, , plus] = card.querySelectorAll(".counter > *");
+    minus.addEventListener("click", () => changeCount(goal, -1));
+    plus.addEventListener("click", () => changeCount(goal, +1));
+    container.appendChild(card);
+  }
+}
+
+function renderStatus() {
+  const container = document.getElementById("status-list");
+  const goals = goalsForSelectedDate();
+  container.innerHTML = "";
+
+  if (!goals.length) {
+    container.innerHTML = `<p class="empty">No active goals for this date.</p>`;
+    return;
+  }
+
+  for (const goal of goals) {
+    const sum = periodSum(goal, state.selectedDate);
+    const fraction = goal.target_count > 0 ? sum / goal.target_count : 0;
+    const { cls, emoji } = classify(fraction);
+    const pct = Math.min(100, Math.round(fraction * 100));
+
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="card-title">${escapeHtml(goal.short_name)}</div>
+      <div class="card-sub">this ${INTERVAL_LABEL[goal.interval] || goal.interval}</div>
+      <div class="status-row">
+        <span class="status-emoji">${emoji}</span>
+        <span class="status-bar"><span class="status-fill ${cls}" style="width:${pct}%"></span></span>
+        <span class="status-frac">${sum}/${goal.target_count}</span>
+      </div>`;
+    container.appendChild(card);
+  }
+}
+
+// Running average of per-period attainment, from the goal's start to the selected date.
+function periodSeries(goal) {
+  const endStr = state.selectedDate;
+  let startStr = goal.start_date || endStr;
+  if (startStr > endStr) return { labels: [], values: [] };
+
+  const sums = new Map();   // periodKey -> summed count
+  const order = [];         // periodKeys in chronological order
+  const d = parseDate(startStr);
+  const end = parseDate(endStr);
+  while (d <= end) {
+    const ds = formatDate(d);
+    const key = periodKey(ds, goal.interval);
+    if (!sums.has(key)) { sums.set(key, 0); order.push(key); }
+    sums.set(key, sums.get(key) + resultCount(goal.goal_id, ds));
+    d.setDate(d.getDate() + 1);
+  }
+
+  // Attainment per period (capped at 1), then a cumulative running average.
+  const labels = [];
+  const values = [];
+  let acc = 0;
+  order.forEach((key, i) => {
+    const attainment = goal.target_count > 0
+      ? Math.min(1, sums.get(key) / goal.target_count)
+      : 0;
+    acc += attainment;
+    labels.push(key);
+    values.push(acc / (i + 1));
+  });
+  return { labels, values };
+}
+
+function renderTrends() {
+  const container = document.getElementById("trends-list");
+  const goals = goalsForSelectedDate();
+  container.innerHTML = "";
+
+  if (!goals.length) {
+    container.innerHTML = `<p class="empty">No active goals for this date.</p>`;
+    return;
+  }
+
+  for (const goal of goals) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="card-title">${escapeHtml(goal.short_name)}</div>
+      <div class="card-sub">running average attainment per ${INTERVAL_LABEL[goal.interval] || goal.interval}</div>
+      <div class="chart-wrap"><canvas></canvas></div>`;
+    container.appendChild(card);
+
+    const { labels, values } = periodSeries(goal);
+    const ctx = card.querySelector("canvas");
+    if (state.charts[goal.goal_id]) state.charts[goal.goal_id].destroy();
+    state.charts[goal.goal_id] = new Chart(ctx, {
+      type: "line",
+      data: {
+        labels,
+        datasets: [{
+          data: values,
+          borderColor: "#4c8dff",
+          backgroundColor: "rgba(76,141,255,0.15)",
+          fill: true,
+          tension: 0.25,
+          pointRadius: 0
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          y: { min: 0, max: 1, ticks: { color: "#9aa6b2", stepSize: 0.25 }, grid: { color: "#232a33" } },
+          x: { ticks: { color: "#9aa6b2", maxTicksLimit: 6 }, grid: { display: false } }
+        }
+      }
+    });
+  }
+}
+
+// ---------- view switching ----------
+function showView(view) {
+  for (const name of ["submit", "status", "trends"]) {
+    document.getElementById(`view-${name}`).classList.toggle("hidden", name !== view);
+  }
+  document.querySelectorAll(".tabbar button").forEach(btn =>
+    btn.classList.toggle("active", btn.dataset.view === view)
+  );
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+// ---------- init ----------
+window.addEventListener("DOMContentLoaded", () => {
+  const form = document.getElementById("gate-form");
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const err = document.getElementById("gate-error");
+    err.textContent = "";
+    try {
+      await login(document.getElementById("password").value);
+    } catch (ex) {
+      state.password = null;
+      err.textContent = ex.message;
+    }
+  });
+
+  document.querySelectorAll(".tabbar button").forEach(btn =>
+    btn.addEventListener("click", () => showView(btn.dataset.view))
+  );
+
+  const dateInput = document.getElementById("date");
+  dateInput.value = state.selectedDate;
+  dateInput.max = todayStr();
+  dateInput.addEventListener("change", () => {
+    state.selectedDate = dateInput.value || todayStr();
+    renderAll();
+  });
+
+  // Resume the session if a password is already stored.
+  const saved = sessionStorage.getItem("gt_pw");
+  if (saved) {
+    login(saved).catch(() => sessionStorage.removeItem("gt_pw"));
+  }
+});

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#111418" />
+  <title>Goal Tracker</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Password gate: nothing loads until the server validates the password. -->
+  <div id="gate" class="gate">
+    <form id="gate-form" class="gate-card">
+      <h1>Goal Tracker</h1>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required />
+      <button type="submit">Unlock</button>
+      <p id="gate-error" class="error"></p>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <input id="date" type="date" aria-label="Selected date" />
+    </header>
+
+    <main>
+      <section id="view-submit" class="view">
+        <h2>Today</h2>
+        <div id="submit-list" class="list"></div>
+      </section>
+
+      <section id="view-status" class="view hidden">
+        <h2>How am I doing</h2>
+        <div id="status-list" class="list"></div>
+      </section>
+
+      <section id="view-trends" class="view hidden">
+        <h2>Trends</h2>
+        <div id="trends-list" class="list"></div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button data-view="submit" class="active">Submit</button>
+      <button data-view="status">Status</button>
+      <button data-view="trends">Trends</button>
+    </nav>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

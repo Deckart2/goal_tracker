@@ -1,0 +1,5 @@
+goal_id,description,short_name,interval,target_count,active,start_date
+1,Stretch every day.,Stretch,day,1,true,2027-01-01
+2,Drink 3 glasses of water.,Water,day,3,true,2027-01-01
+3,Exercise at least 4 times per week.,Exercise,week,4,true,2027-01-01
+4,Read on 20 days this month.,Read,month,20,true,2027-01-01
