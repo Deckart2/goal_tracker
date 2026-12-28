@@ -68,7 +68,6 @@ async function login(password) {
   const data = await api("getData");
   state.goals = data.goals;
   state.results = data.results;
-  sessionStorage.setItem("gt_pw", password);
   document.getElementById("gate").classList.add("hidden");
   document.getElementById("app").classList.remove("hidden");
   renderAll();
@@ -153,6 +152,16 @@ function classify(fraction) {
   return { cls: "g-none", emoji: "😞", label: "No progress" };
 }
 
+// Gradation colors in JS form, for coloring chart bars. Mirror styles.css.
+const GRAD_COLORS = {
+  "g-met": "#22c55e",
+  "g-near": "#86d472",
+  "g-close": "#e3c74b",
+  "g-under": "#e8923c",
+  "g-barely": "#e36a6a",
+  "g-none": "#d64545"
+};
+
 // How far through the current period the selected date is, as a 0..1 fraction.
 // (A plain day has no meaningful pace, so it returns 1.)
 function elapsedFraction(interval, dateStr) {
@@ -204,6 +213,7 @@ function renderAll() {
   renderSubmission();
   renderStatus();
   renderTrends();
+  renderByDay();
 }
 
 const INTERVAL_LABEL = { day: "day", week: "week", month: "month", year: "year" };
@@ -276,6 +286,27 @@ function renderStatus() {
   }
 }
 
+// Buckets summed counts by period, from the goal's start to the selected date.
+// Returns periodKeys in chronological order plus the end date for callers.
+function periodSums(goal) {
+  const endStr = state.selectedDate;
+  const startStr = goal.start_date || endStr;
+  const sums = new Map();
+  const order = [];
+  if (startStr > endStr) return { sums, order, endStr };
+
+  const d = parseDate(startStr);
+  const end = parseDate(endStr);
+  while (d <= end) {
+    const ds = formatDate(d);
+    const key = periodKey(ds, goal.interval);
+    if (!sums.has(key)) { sums.set(key, 0); order.push(key); }
+    sums.set(key, sums.get(key) + resultCount(goal.goal_id, ds));
+    d.setDate(d.getDate() + 1);
+  }
+  return { sums, order, endStr };
+}
+
 // Number of periods that make up a ~2-week rolling window.
 function rollingWindow(interval) {
   switch (interval) {
@@ -290,29 +321,14 @@ function rollingWindow(interval) {
 // the selected day has no submitted entry (an unstarted in-progress period).
 // Points are only plotted once a full rolling window of data exists.
 function periodSeries(goal) {
-  const endStr = state.selectedDate;
-  let startStr = goal.start_date || endStr;
-  if (startStr > endStr) return { labels: [], values: [] };
-
-  const sums = new Map();   // periodKey -> summed count
-  const order = [];         // periodKeys in chronological order
-  const d = parseDate(startStr);
-  const end = parseDate(endStr);
-  while (d <= end) {
-    const ds = formatDate(d);
-    const key = periodKey(ds, goal.interval);
-    if (!sums.has(key)) { sums.set(key, 0); order.push(key); }
-    sums.set(key, sums.get(key) + resultCount(goal.goal_id, ds));
-    d.setDate(d.getDate() + 1);
-  }
+  const { sums, order, endStr } = periodSums(goal);
+  if (!order.length) return { labels: [], values: [] };
 
   // Drop the trailing (current) period if nothing was submitted for the day.
-  if (order.length && !hasResult(goal.goal_id, endStr)) {
-    order.pop();
-  }
+  const keys = (!hasResult(goal.goal_id, endStr)) ? order.slice(0, -1) : order;
 
-  // Binary success per remaining period (target met or not), oldest first.
-  const achieved = order.map(key =>
+  // Binary success per period (target met or not), oldest first.
+  const achieved = keys.map(key =>
     (goal.target_count > 0 && sums.get(key) >= goal.target_count) ? 1 : 0
   );
 
@@ -323,10 +339,19 @@ function periodSeries(goal) {
   for (let i = W - 1; i < achieved.length; i++) {
     let sum = 0;
     for (let j = i - W + 1; j <= i; j++) sum += achieved[j];
-    labels.push(order[i]);
+    labels.push(keys[i]);
     values.push(sum / W);
   }
   return { labels, values };
+}
+
+// Per-period attainment for the "By Day" view: the fraction achieved and the
+// raw count each period, from the goal's start to the selected date.
+function periodBreakdown(goal) {
+  const { sums, order } = periodSums(goal);
+  const fractions = order.map(k => goal.target_count > 0 ? sums.get(k) / goal.target_count : 0);
+  const counts = order.map(k => sums.get(k));
+  return { labels: order, fractions, counts };
 }
 
 function renderTrends() {
@@ -386,9 +411,68 @@ function renderTrends() {
   }
 }
 
+// Per-period attainment as colored bars: full/empty for daily goals, partial
+// (e.g. 2/3) for interval goals. Bar height is the fraction, capped at 1.
+function renderByDay() {
+  const container = document.getElementById("byday-list");
+  const goals = goalsForSelectedDate();
+  container.innerHTML = "";
+
+  if (!goals.length) {
+    container.innerHTML = `<p class="empty">No active goals for this date.</p>`;
+    return;
+  }
+
+  for (const goal of goals) {
+    const { labels, fractions, counts } = periodBreakdown(goal);
+    const card = document.createElement("div");
+    card.className = "card";
+
+    if (!labels.length) {
+      card.innerHTML = `
+        <div class="card-title">${escapeHtml(goal.short_name)}</div>
+        <p class="empty">No data yet.</p>`;
+      container.appendChild(card);
+      continue;
+    }
+
+    card.innerHTML = `
+      <div class="card-title">${escapeHtml(goal.short_name)}</div>
+      <div class="chart-wrap"><canvas></canvas></div>`;
+    container.appendChild(card);
+
+    const ctx = card.querySelector("canvas");
+    const chartKey = "byday-" + goal.goal_id;
+    if (state.charts[chartKey]) state.charts[chartKey].destroy();
+    state.charts[chartKey] = new Chart(ctx, {
+      type: "bar",
+      data: {
+        labels,
+        datasets: [{
+          data: fractions.map(f => Math.min(1, f)),
+          backgroundColor: fractions.map(f => GRAD_COLORS[classify(f).cls]),
+          borderWidth: 0
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: (c) => `${counts[c.dataIndex]}/${goal.target_count}` } }
+        },
+        scales: {
+          y: { min: 0, max: 1, ticks: { color: "#9aa6b2", stepSize: 0.25 }, grid: { color: "#232a33" } },
+          x: { ticks: { color: "#9aa6b2", maxTicksLimit: 8 }, grid: { display: false } }
+        }
+      }
+    });
+  }
+}
+
 // ---------- view switching ----------
 function showView(view) {
-  for (const name of ["submit", "status", "trends"]) {
+  for (const name of ["submit", "status", "trends", "byday"]) {
     document.getElementById(`view-${name}`).classList.toggle("hidden", name !== view);
   }
   document.querySelectorAll(".tabbar button").forEach(btn =>
@@ -432,9 +516,4 @@ window.addEventListener("DOMContentLoaded", () => {
     renderAll();
   });
 
-  // Resume the session if a password is already stored.
-  const saved = sessionStorage.getItem("gt_pw");
-  if (saved) {
-    login(saved).catch(() => sessionStorage.removeItem("gt_pw"));
-  }
 });
