@@ -80,6 +80,11 @@ function resultCount(goalId, dateStr) {
   return r ? r.count : 0;
 }
 
+// True when an entry exists for that day (distinct from an entry of count 0).
+function hasResult(goalId, dateStr) {
+  return state.results.some(x => x.goal_id === goalId && x.date === dateStr);
+}
+
 function setLocalResult(goalId, dateStr, count) {
   const existing = state.results.find(x => x.goal_id === goalId && x.date === dateStr);
   if (existing) {
@@ -271,7 +276,9 @@ function renderStatus() {
   }
 }
 
-// Running average of per-period attainment, from the goal's start to the selected date.
+// Running share of periods in which the goal was fully achieved, from the
+// goal's start to the selected date. The current period is dropped only when
+// the selected day has no submitted entry (an unstarted in-progress period).
 function periodSeries(goal) {
   const endStr = state.selectedDate;
   let startStr = goal.start_date || endStr;
@@ -289,17 +296,19 @@ function periodSeries(goal) {
     d.setDate(d.getDate() + 1);
   }
 
-  // Attainment per period (capped at 1), then a cumulative running average.
+  // Drop the trailing (current) period if nothing was submitted for the day.
+  if (order.length && !hasResult(goal.goal_id, endStr)) {
+    order.pop();
+  }
+
+  // Each period is a binary success (target met or not); plot the running share.
   const labels = [];
   const values = [];
-  let acc = 0;
+  let achieved = 0;
   order.forEach((key, i) => {
-    const attainment = goal.target_count > 0
-      ? Math.min(1, sums.get(key) / goal.target_count)
-      : 0;
-    acc += attainment;
+    if (goal.target_count > 0 && sums.get(key) >= goal.target_count) achieved++;
     labels.push(key);
-    values.push(acc / (i + 1));
+    values.push(achieved / (i + 1));
   });
   return { labels, values };
 }
@@ -319,7 +328,7 @@ function renderTrends() {
     card.className = "card";
     card.innerHTML = `
       <div class="card-title">${escapeHtml(goal.short_name)}</div>
-      <div class="card-sub">running average attainment per ${INTERVAL_LABEL[goal.interval] || goal.interval}</div>
+      <div class="card-sub">share of ${INTERVAL_LABEL[goal.interval] || goal.interval}s achieved over time</div>
       <div class="chart-wrap"><canvas></canvas></div>`;
     container.appendChild(card);
 
