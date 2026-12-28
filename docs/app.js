@@ -89,23 +89,46 @@ function setLocalResult(goalId, dateStr, count) {
   }
 }
 
-async function changeCount(goal, delta) {
+// Counter taps update local state only; nothing is saved until Submit.
+const dirty = new Set(); // keys of "goal_id|date" changed but not yet submitted
+
+function changeCount(goal, delta) {
   const dateStr = state.selectedDate;
   const current = resultCount(goal.goal_id, dateStr);
   const next = Math.max(0, current + delta);
   if (next === current) return;
 
-  setLocalResult(goal.goal_id, dateStr, next); // optimistic
+  setLocalResult(goal.goal_id, dateStr, next);
+  dirty.add(`${goal.goal_id}|${dateStr}`);
+  setSubmitMsg("");
   renderSubmission();
   renderStatus();
-  try {
-    await api("setResult", { goal_id: goal.goal_id, date: dateStr, count: next });
-  } catch (err) {
-    setLocalResult(goal.goal_id, dateStr, current); // revert on failure
-    renderSubmission();
-    renderStatus();
-    alert("Could not save: " + err.message);
+}
+
+async function submitEntries() {
+  if (dirty.size === 0) {
+    setSubmitMsg("No changes to submit.");
+    return;
   }
+  const btn = document.getElementById("submit-btn");
+  btn.disabled = true;
+  setSubmitMsg("Saving…");
+  try {
+    for (const key of Array.from(dirty)) {
+      const [goalId, dateStr] = key.split("|");
+      await api("setResult", { goal_id: goalId, date: dateStr, count: resultCount(goalId, dateStr) });
+      dirty.delete(key);
+    }
+    setSubmitMsg("Saved ✓");
+  } catch (err) {
+    setSubmitMsg("Save failed: " + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function setSubmitMsg(text) {
+  document.getElementById("submit-msg").textContent = text;
 }
 
 // Active goals whose start_date is on or before the selected date.
@@ -123,6 +146,44 @@ function classify(fraction) {
   if (fraction >= 0.25) return { cls: "g-under",  emoji: "😕", label: "Underway" };
   if (fraction > 0)     return { cls: "g-barely", emoji: "🙁", label: "Barely started" };
   return { cls: "g-none", emoji: "😞", label: "No progress" };
+}
+
+// How far through the current period the selected date is, as a 0..1 fraction.
+// (A plain day has no meaningful pace, so it returns 1.)
+function elapsedFraction(interval, dateStr) {
+  const d = parseDate(dateStr);
+  switch (interval) {
+    case "week": {
+      const dowMon = (d.getDay() + 6) % 7; // Mon=0 .. Sun=6
+      return (dowMon + 1) / 7;
+    }
+    case "month": {
+      const daysInMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+      return d.getDate() / daysInMonth;
+    }
+    case "year": {
+      const startOfYear = new Date(d.getFullYear(), 0, 1);
+      const dayOfYear = Math.floor((d - startOfYear) / 86400000) + 1;
+      const leap = (d.getFullYear() % 4 === 0 && d.getFullYear() % 100 !== 0) || d.getFullYear() % 400 === 0;
+      return dayOfYear / (leap ? 366 : 365);
+    }
+    case "day":
+    default:
+      return 1;
+  }
+}
+
+// Compares actual attainment to the pace expected by this point in the period.
+// `expected` is the attainment fraction you'd have if perfectly on pace.
+function classifyPace(fraction, expected, interval) {
+  if (fraction >= 1) return { cls: "pace-met", label: "Met" };
+  if (interval === "day") {
+    return { cls: "pace-behind", label: "Not done" };
+  }
+  const ratio = expected > 0 ? fraction / expected : 1;
+  if (ratio >= 1)    return { cls: "pace-ontrack", label: "On track" };
+  if (ratio >= 0.75) return { cls: "pace-slight",  label: "Slightly behind" };
+  return { cls: "pace-behind", label: "Behind" };
 }
 
 // Total count for a goal across the period containing the selected date.
@@ -188,16 +249,24 @@ function renderStatus() {
     const { cls, emoji } = classify(fraction);
     const pct = Math.min(100, Math.round(fraction * 100));
 
+    const expected = elapsedFraction(goal.interval, state.selectedDate);
+    const pace = classifyPace(fraction, expected, goal.interval);
+    // Pace tick only makes sense for multi-day periods.
+    const tick = goal.interval === "day"
+      ? ""
+      : `<span class="status-tick" style="left:${Math.round(expected * 100)}%"></span>`;
+
     const card = document.createElement("div");
     card.className = "card";
     card.innerHTML = `
       <div class="card-title">${escapeHtml(goal.short_name)}</div>
-      <div class="card-sub">this ${INTERVAL_LABEL[goal.interval] || goal.interval}</div>
+      <div class="card-sub">${goal.interval === "day" ? "today" : "this " + (INTERVAL_LABEL[goal.interval] || goal.interval)}</div>
       <div class="status-row">
         <span class="status-emoji">${emoji}</span>
-        <span class="status-bar"><span class="status-fill ${cls}" style="width:${pct}%"></span></span>
+        <span class="status-bar"><span class="status-fill ${cls}" style="width:${pct}%"></span>${tick}</span>
         <span class="status-frac">${sum}/${goal.target_count}</span>
-      </div>`;
+      </div>
+      <div class="pace ${pace.cls}">${pace.label}</div>`;
     container.appendChild(card);
   }
 }
@@ -318,11 +387,14 @@ window.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => showView(btn.dataset.view))
   );
 
+  document.getElementById("submit-btn").addEventListener("click", submitEntries);
+
   const dateInput = document.getElementById("date");
   dateInput.value = state.selectedDate;
   dateInput.max = todayStr();
   dateInput.addEventListener("change", () => {
     state.selectedDate = dateInput.value || todayStr();
+    setSubmitMsg("");
     renderAll();
   });
 
