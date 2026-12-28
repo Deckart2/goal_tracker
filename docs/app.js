@@ -451,12 +451,14 @@ function renderByDay() {
           showLine: false,
           pointRadius: 4,
           pointBackgroundColor: values.map(v => GRAD_COLORS[classify(v).cls]),
-          pointBorderWidth: 0
+          pointBorderWidth: 0,
+          clip: false // let dots at y=0 and y=1 draw fully instead of being cut off
         }]
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        layout: { padding: { top: 8, bottom: 8 } },
         plugins: {
           legend: { display: false },
           tooltip: { callbacks: { label: (c) => `${counts[c.dataIndex]}/${goal.target_count}` } }
