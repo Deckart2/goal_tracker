@@ -345,15 +345,6 @@ function periodSeries(goal) {
   return { labels, values };
 }
 
-// Per-period attainment for the "By Day" view: the fraction achieved and the
-// raw count each period, from the goal's start to the selected date.
-function periodBreakdown(goal) {
-  const { sums, order } = periodSums(goal);
-  const fractions = order.map(k => goal.target_count > 0 ? sums.get(k) / goal.target_count : 0);
-  const counts = order.map(k => sums.get(k));
-  return { labels: order, fractions, counts };
-}
-
 function renderTrends() {
   const container = document.getElementById("trends-list");
   const goals = goalsForSelectedDate();
@@ -411,8 +402,10 @@ function renderTrends() {
   }
 }
 
-// Per-period attainment as colored bars: full/empty for daily goals, partial
-// (e.g. 2/3) for interval goals. Bar height is the fraction, capped at 1.
+const BYDAY_DAYS = 30; // default window: roughly the last month
+
+// A dot per calendar day over the last month: y = share of that day's target
+// achieved (1 = met, 0 = nothing, partial in between), colored by gradation.
 function renderByDay() {
   const container = document.getElementById("byday-list");
   const goals = goalsForSelectedDate();
@@ -424,18 +417,23 @@ function renderByDay() {
   }
 
   for (const goal of goals) {
-    const { labels, fractions, counts } = periodBreakdown(goal);
-    const card = document.createElement("div");
-    card.className = "card";
-
-    if (!labels.length) {
-      card.innerHTML = `
-        <div class="card-title">${escapeHtml(goal.short_name)}</div>
-        <p class="empty">No data yet.</p>`;
-      container.appendChild(card);
-      continue;
+    const end = parseDate(state.selectedDate);
+    const labels = [];
+    const values = [];
+    const counts = [];
+    for (let i = BYDAY_DAYS - 1; i >= 0; i--) {
+      const d = new Date(end);
+      d.setDate(d.getDate() - i);
+      const ds = formatDate(d);
+      if (goal.start_date && ds < goal.start_date) continue;
+      const count = resultCount(goal.goal_id, ds);
+      labels.push(ds);
+      counts.push(count);
+      values.push(goal.target_count > 0 ? Math.min(1, count / goal.target_count) : 0);
     }
 
+    const card = document.createElement("div");
+    card.className = "card";
     card.innerHTML = `
       <div class="card-title">${escapeHtml(goal.short_name)}</div>
       <div class="chart-wrap"><canvas></canvas></div>`;
@@ -445,13 +443,15 @@ function renderByDay() {
     const chartKey = "byday-" + goal.goal_id;
     if (state.charts[chartKey]) state.charts[chartKey].destroy();
     state.charts[chartKey] = new Chart(ctx, {
-      type: "bar",
+      type: "line",
       data: {
         labels,
         datasets: [{
-          data: fractions.map(f => Math.min(1, f)),
-          backgroundColor: fractions.map(f => GRAD_COLORS[classify(f).cls]),
-          borderWidth: 0
+          data: values,
+          showLine: false,
+          pointRadius: 4,
+          pointBackgroundColor: values.map(v => GRAD_COLORS[classify(v).cls]),
+          pointBorderWidth: 0
         }]
       },
       options: {
@@ -463,7 +463,7 @@ function renderByDay() {
         },
         scales: {
           y: { min: 0, max: 1, ticks: { color: "#9aa6b2", stepSize: 0.25 }, grid: { color: "#232a33" } },
-          x: { ticks: { color: "#9aa6b2", maxTicksLimit: 8 }, grid: { display: false } }
+          x: { ticks: { color: "#9aa6b2", maxTicksLimit: 6 }, grid: { display: false } }
         }
       }
     });
